@@ -160,7 +160,7 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
     return token_level_scores - kl * kl_ratio
 
 
-def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange):
+def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange, token_level_loss=False):
     """Adapted from https://github.com/huggingface/trl/blob/main/trl/trainer/ppo_trainer.py#L1122
 
     Args:
@@ -174,12 +174,23 @@ def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange)
             shape: (bs, response_length)
         cliprange: (float)
             The clip range used in PPO. See https://arxiv.org/abs/1707.06347
+        token_level_loss: (bool)
+            If True, use DAPO-style token-level loss: return the sum of per-token losses
+            and the token count, so the caller can aggregate across micro-batches by
+            total_sum / total_token_count. This eliminates the sequence-length bias where
+            short sequences get disproportionately higher per-token gradient weight.
+            If False (default), use the original masked_mean (backward compatible).
 
     Returns:
-        pg_loss: `a scalar torch.Tensor`
-            policy gradient loss computed via PPO
-        pg_clipfrac: (float)
-            a float number indicating the fraction of policy gradient loss being clipped
+        If token_level_loss=False:
+            pg_loss: `a scalar torch.Tensor` - policy gradient loss computed via PPO
+            pg_clipfrac: (float)
+            ppo_kl: (float)
+        If token_level_loss=True:
+            pg_loss_sum: `a scalar torch.Tensor` - sum of per-token pg losses (not averaged)
+            pg_clipfrac: (float)
+            ppo_kl: (float)
+            token_count: `a scalar torch.Tensor` - number of valid tokens in this batch
 
     """
     negative_approx_kl = log_prob - old_log_prob
@@ -189,9 +200,16 @@ def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange)
     pg_losses = -advantages * ratio
     pg_losses2 = -advantages * torch.clamp(ratio, 1.0 - cliprange, 1.0 + cliprange)
 
-    pg_loss = verl_F.masked_mean(torch.max(pg_losses, pg_losses2), eos_mask)
+    pg_loss_per_token = torch.max(pg_losses, pg_losses2)
     pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses).float(), eos_mask)
-    return pg_loss, pg_clipfrac, ppo_kl
+
+    if token_level_loss:
+        pg_loss_sum = (pg_loss_per_token * eos_mask).sum()
+        token_count = eos_mask.sum()
+        return pg_loss_sum, pg_clipfrac, ppo_kl, token_count
+    else:
+        pg_loss = verl_F.masked_mean(pg_loss_per_token, eos_mask)
+        return pg_loss, pg_clipfrac, ppo_kl
 
 
 def compute_entropy_loss(logits, eos_mask):

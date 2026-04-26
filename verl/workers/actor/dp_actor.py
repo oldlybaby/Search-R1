@@ -219,6 +219,8 @@ class DataParallelPPOActor(BasePPOActor):
         # See PPO paper for details. https://arxiv.org/abs/1707.06347
         dataloader = batch.split(self.config.ppo_mini_batch_size)
 
+        use_token_level_loss = getattr(self.config, 'token_level_loss', False)
+
         metrics = {}
         for batch_idx, data in enumerate(dataloader):
             # split batch into micro_batches
@@ -231,6 +233,21 @@ class DataParallelPPOActor(BasePPOActor):
                 micro_batches = mini_batch.split(self.config.ppo_micro_batch_size)
 
             self.actor_optimizer.zero_grad()
+
+            if use_token_level_loss:
+                # DAPO-style Token-Level Loss:
+                # Pre-compute total token count across all micro-batches in this mini-batch,
+                # so each micro-batch's backward contribution is weighted by its token share.
+                # This ensures every token has equal weight regardless of sequence length,
+                # eliminating the length bias in vanilla GRPO.
+                total_token_count = 0.0
+                for mb in micro_batches:
+                    resp_len = mb['responses'].size(1)
+                    if self.config.state_masking:
+                        mb_mask = mb['loss_mask']
+                    else:
+                        mb_mask = mb['attention_mask'][:, -resp_len:]
+                    total_token_count += mb_mask.sum().item()
 
             for data in micro_batches:
                 data = data.cuda()  # actor device is cpu when using offload
@@ -249,39 +266,81 @@ class DataParallelPPOActor(BasePPOActor):
                 # all return: (bsz, response_length)
                 entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature)
 
-                pg_loss, pg_clipfrac, ppo_kl = core_algos.compute_policy_loss(old_log_prob=old_log_prob,
-                                                                              log_prob=log_prob,
-                                                                              advantages=advantages,
-                                                                              eos_mask=response_mask,
-                                                                              cliprange=clip_ratio)
-                # compute entropy loss from entropy
-                entropy_loss = verl_F.masked_mean(entropy, response_mask)
+                if use_token_level_loss:
+                    # Token-level loss: get per-token loss sum and count
+                    pg_loss_sum, pg_clipfrac, ppo_kl, token_count = core_algos.compute_policy_loss(
+                        old_log_prob=old_log_prob,
+                        log_prob=log_prob,
+                        advantages=advantages,
+                        eos_mask=response_mask,
+                        cliprange=clip_ratio,
+                        token_level_loss=True)
 
-                # compute policy loss
-                policy_loss = pg_loss - entropy_loss * entropy_coeff
+                    entropy_sum = (entropy * response_mask).sum()
 
-                if self.config.use_kl_loss:
-                    ref_log_prob = data['ref_log_prob']
-                    # compute kl loss
-                    kld = core_algos.kl_penalty(logprob=log_prob,
-                                                ref_logprob=ref_log_prob,
-                                                kl_penalty=self.config.kl_loss_type)
-                    kl_loss = masked_mean(kld, response_mask)
+                    # Divide by total_token_count (across all micro-batches) for true
+                    # token-level averaging. Each token contributes equally to the final loss.
+                    pg_loss = pg_loss_sum / total_token_count
+                    entropy_loss = entropy_sum / total_token_count
+                    policy_loss = pg_loss - entropy_loss * entropy_coeff
 
-                    policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
-                    metrics['actor/kl_loss'] = kl_loss.detach().item()
-                    metrics['actor/kl_coef'] = self.config.kl_loss_coef
+                    if self.config.use_kl_loss:
+                        ref_log_prob = data['ref_log_prob']
+                        kld = core_algos.kl_penalty(logprob=log_prob,
+                                                    ref_logprob=ref_log_prob,
+                                                    kl_penalty=self.config.kl_loss_type)
+                        kl_loss = (kld * response_mask).sum() / total_token_count
+                        policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
+                        metrics['actor/kl_loss'] = kl_loss.detach().item()
+                        metrics['actor/kl_coef'] = self.config.kl_loss_coef
 
-                loss = policy_loss / self.gradient_accumulation
-                loss.backward()
+                    loss = policy_loss
+                    loss.backward()
 
-                data = {
-                    'actor/entropy_loss': entropy_loss.detach().item(),
-                    'actor/pg_loss': pg_loss.detach().item(),
-                    'actor/pg_clipfrac': pg_clipfrac.detach().item(),
-                    'actor/ppo_kl': ppo_kl.detach().item(),
-                }
-                append_to_dict(metrics, data)
+                    # Log per-micro-batch metrics (using micro-batch token count for readable values)
+                    data = {
+                        'actor/entropy_loss': (entropy_sum / token_count).detach().item(),
+                        'actor/pg_loss': (pg_loss_sum / token_count).detach().item(),
+                        'actor/pg_clipfrac': pg_clipfrac.detach().item(),
+                        'actor/ppo_kl': ppo_kl.detach().item(),
+                    }
+                    append_to_dict(metrics, data)
+
+                else:
+                    # Original behavior (backward compatible)
+                    pg_loss, pg_clipfrac, ppo_kl = core_algos.compute_policy_loss(old_log_prob=old_log_prob,
+                                                                                  log_prob=log_prob,
+                                                                                  advantages=advantages,
+                                                                                  eos_mask=response_mask,
+                                                                                  cliprange=clip_ratio)
+                    # compute entropy loss from entropy
+                    entropy_loss = verl_F.masked_mean(entropy, response_mask)
+
+                    # compute policy loss
+                    policy_loss = pg_loss - entropy_loss * entropy_coeff
+
+                    if self.config.use_kl_loss:
+                        ref_log_prob = data['ref_log_prob']
+                        # compute kl loss
+                        kld = core_algos.kl_penalty(logprob=log_prob,
+                                                    ref_logprob=ref_log_prob,
+                                                    kl_penalty=self.config.kl_loss_type)
+                        kl_loss = masked_mean(kld, response_mask)
+
+                        policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
+                        metrics['actor/kl_loss'] = kl_loss.detach().item()
+                        metrics['actor/kl_coef'] = self.config.kl_loss_coef
+
+                    loss = policy_loss / self.gradient_accumulation
+                    loss.backward()
+
+                    data = {
+                        'actor/entropy_loss': entropy_loss.detach().item(),
+                        'actor/pg_loss': pg_loss.detach().item(),
+                        'actor/pg_clipfrac': pg_clipfrac.detach().item(),
+                        'actor/ppo_kl': ppo_kl.detach().item(),
+                    }
+                    append_to_dict(metrics, data)
 
             grad_norm = self._optimizer_step()
             data = {'actor/grad_norm': grad_norm.detach().item()}
