@@ -111,6 +111,7 @@ def compute_gae_advantage_return(token_level_rewards: torch.Tensor, values: torc
 def compute_grpo_outcome_advantage(token_level_rewards: torch.Tensor,
                                    eos_mask: torch.Tensor,
                                    index: torch.Tensor,
+                                   norm_adv_by_std: bool = False,
                                    epsilon: float = 1e-6):
     """
     Compute advantage for GRPO, operating only on Outcome reward 
@@ -120,6 +121,12 @@ def compute_grpo_outcome_advantage(token_level_rewards: torch.Tensor,
             shape: (bs, response_length)
         eos_mask: `(torch.Tensor)`
             shape: (bs, response_length)
+        index: `(torch.Tensor or array)`
+            prompt index for grouping responses
+        norm_adv_by_std: (bool)
+            If True, normalize advantage by group std (vanilla GRPO).
+            If False (default), use Dr.GRPO style: only subtract group mean,
+            avoiding advantage explosion when std -> 0 for easy/hard prompts.
     
     Returns:
         advantages: `(torch.Tensor)`
@@ -149,7 +156,10 @@ def compute_grpo_outcome_advantage(token_level_rewards: torch.Tensor,
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
         for i in range(bsz):
-            scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
+            if norm_adv_by_std:
+                scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
+            else:
+                scores[i] = scores[i] - id2mean[index[i]]
         scores = scores.unsqueeze(-1).tile([1, response_length]) * eos_mask
 
     return scores, scores
@@ -160,7 +170,7 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
     return token_level_scores - kl * kl_ratio
 
 
-def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange, token_level_loss=False):
+def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange, cliprange_high=None, token_level_loss=False):
     """Adapted from https://github.com/huggingface/trl/blob/main/trl/trainer/ppo_trainer.py#L1122
 
     Args:
@@ -173,7 +183,12 @@ def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange,
         eos_mask: `(torch.Tensor)`
             shape: (bs, response_length)
         cliprange: (float)
-            The clip range used in PPO. See https://arxiv.org/abs/1707.06347
+            The lower clip range (epsilon_low). See https://arxiv.org/abs/1707.06347
+        cliprange_high: (float or None)
+            The upper clip range (epsilon_high) for DAPO-style asymmetric clipping.
+            If None, uses symmetric clipping with cliprange for both sides.
+            Set higher than cliprange (e.g. 0.28 vs 0.2) to give low-probability
+            exploration tokens more room to increase, preventing entropy collapse.
         token_level_loss: (bool)
             If True, use DAPO-style token-level loss: return the sum of per-token losses
             and the token count, so the caller can aggregate across micro-batches by
@@ -197,8 +212,11 @@ def compute_policy_loss(old_log_prob, log_prob, advantages, eos_mask, cliprange,
     ratio = torch.exp(negative_approx_kl)
     ppo_kl = verl_F.masked_mean(-negative_approx_kl, eos_mask)
 
+    clip_low = 1.0 - cliprange
+    clip_high = 1.0 + (cliprange_high if cliprange_high is not None else cliprange)
+
     pg_losses = -advantages * ratio
-    pg_losses2 = -advantages * torch.clamp(ratio, 1.0 - cliprange, 1.0 + cliprange)
+    pg_losses2 = -advantages * torch.clamp(ratio, clip_low, clip_high)
 
     pg_loss_per_token = torch.max(pg_losses, pg_losses2)
     pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses).float(), eos_mask)
